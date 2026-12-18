@@ -8,8 +8,14 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { audioEngine } from '../../audio/audioEngine';
 import type { MicTelemetry } from '../../audio/micDetector';
 import type { MidiConnectionStatus, MidiDeviceInfo } from '../../audio/midiManager';
+import {
+  SYNTH_VOICE_OPTIONS,
+  normalizePianoOctaveSpan,
+  normalizeSynthVoice,
+} from '../../engine/moduleCatalog';
 import { KEY_SIGNATURES } from '../../engine/pitch';
 import type {
   ClefMode,
@@ -18,7 +24,7 @@ import type {
   ModuleId,
   NotationSystem,
   PacingMode,
-  SynthVoice,
+  PianoOctaveSpan,
 } from '../../engine/types';
 import { useAppStore } from '../../store/useAppStore';
 
@@ -55,6 +61,11 @@ export function PracticeDrawer({
   const updateSettings = useAppStore((s) => s.updateSettings);
 
   if (!isOpen) return null;
+
+  const activeVoice = normalizeSynthVoice(settings.synthVoice);
+  const activeVoiceLabel =
+    SYNTH_VOICE_OPTIONS.find((v) => v.id === activeVoice)?.label ?? 'Grand Piano';
+  const activeSpan = normalizePianoOctaveSpan(settings.pianoOctaveSpan);
 
   const setSource = (src: InputSource) => {
     updateSettings({ inputSource: src });
@@ -596,17 +607,50 @@ export function PracticeDrawer({
             </select>
           </div>
 
+          <div className="space-y-1.5 pt-1">
+            <span className="block text-slate-300">Instrument Sound</span>
+            <div className="grid grid-cols-2 gap-1.5">
+              {SYNTH_VOICE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-testid={`drawer-voice-${opt.id}`}
+                  onClick={() => {
+                    audioEngine.setSynthVoice(opt.id);
+                    updateSettings({ synthVoice: opt.id });
+                  }}
+                  className={`rounded-lg border px-2 py-1.5 text-left font-semibold transition ${
+                    activeVoice === opt.id
+                      ? 'border-amber-500 bg-amber-500/20 text-amber-300'
+                      : 'border-[#232933] bg-[#14181F] text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div className="flex items-center justify-between pt-1">
-            <span className="text-slate-300">Synth Voice</span>
+            <span className="text-slate-300">Keyboard Size</span>
             <select
-              value={settings.synthVoice}
-              onChange={(e) =>
-                updateSettings({ synthVoice: e.target.value as SynthVoice })
-              }
+              data-testid="drawer-keyboard-size"
+              value={String(activeSpan)}
+              onChange={(e) => {
+                const raw = e.target.value;
+                const nextSpan: PianoOctaveSpan =
+                  raw === 'full' || raw === 'auto'
+                    ? raw
+                    : (Number(raw) as 2 | 3 | 4);
+                updateSettings({ pianoOctaveSpan: nextSpan });
+              }}
               className="rounded-lg border border-[#232933] bg-[#14181F] px-2 py-1 text-slate-200 outline-none"
             >
-              <option value="studio-piano">Studio Piano</option>
-              <option value="electric-piano">Electric Piano</option>
+              <option value="full">Full 88-Key (A0–C8)</option>
+              <option value="auto">Auto Fit</option>
+              <option value="2">2 Octaves</option>
+              <option value="3">3 Octaves</option>
+              <option value="4">4 Octaves</option>
             </select>
           </div>
 
@@ -651,7 +695,7 @@ export function PracticeDrawer({
             ) : (
               <>
                 <Volume2 className="h-4 w-4 text-emerald-400" />
-                <span>Audio Active (Local Synth)</span>
+                <span>Audio Active ({activeVoiceLabel})</span>
               </>
             )}
           </button>

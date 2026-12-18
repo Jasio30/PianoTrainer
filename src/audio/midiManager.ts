@@ -36,6 +36,22 @@ export function useMidiManager() {
   const activeSetRef = useRef(new Set<number>());
   const accessRef = useRef<MIDIAccess | null>(null);
 
+  const releaseAllMidiNotes = useCallback(() => {
+    if (activeSetRef.current.size === 0) return;
+    const now = performance.now();
+    for (const note of activeSetRef.current) {
+      audioEngine.noteOff(note);
+      inputBus.emit({
+        type: 'noteOff',
+        midi: note,
+        source: 'midi',
+        timestampMs: now,
+      });
+    }
+    activeSetRef.current.clear();
+    setActiveMidiNotes([]);
+  }, []);
+
   const handleMidiMessage = useCallback(
     (inputId: string, event: MIDIMessageEvent) => {
       if (selectedRef.current !== 'all' && selectedRef.current !== inputId) {
@@ -73,9 +89,13 @@ export function useMidiManager() {
           source: 'midi',
           timestampMs,
         });
+      } else if (command === 0xb0 && (note === 120 || note === 123)) {
+        // CC 120 (All Sound Off) / CC 123 (All Notes Off)
+        releaseAllMidiNotes();
+        audioEngine.releaseAll();
       }
     },
-    [],
+    [releaseAllMidiNotes],
   );
 
   const syncInputs = useCallback(
@@ -112,6 +132,7 @@ export function useMidiManager() {
   }, [syncInputs]);
 
   const disconnectMidi = useCallback(() => {
+    releaseAllMidiNotes();
     if (accessRef.current) {
       accessRef.current.onstatechange = null;
       accessRef.current.inputs.forEach((input) => {
@@ -119,18 +140,17 @@ export function useMidiManager() {
       });
       accessRef.current = null;
     }
-    activeSetRef.current.clear();
-    setActiveMidiNotes([]);
     setDevices([]);
     setStatus(
       typeof navigator !== 'undefined' && 'requestMIDIAccess' in navigator
         ? 'idle'
         : 'unsupported',
     );
-  }, []);
+  }, [releaseAllMidiNotes]);
 
   useEffect(() => {
     return () => {
+      releaseAllMidiNotes();
       if (accessRef.current) {
         accessRef.current.onstatechange = null;
         accessRef.current.inputs.forEach((input) => {
@@ -138,7 +158,7 @@ export function useMidiManager() {
         });
       }
     };
-  }, []);
+  }, [releaseAllMidiNotes]);
 
   return {
     status,

@@ -17,8 +17,13 @@ import { useMidiManager } from '../../audio/midiManager';
 import { useQwertyInput } from '../../audio/qwertyMapper';
 import { generateNextSessionDrill } from '../../engine/generators/session';
 import { inputBus } from '../../engine/inputBus';
-import { CATEGORY_MAP, MODULE_MAP } from '../../engine/moduleCatalog';
-import type { DrillPrompt } from '../../engine/types';
+import {
+  CATEGORY_MAP,
+  MODULE_MAP,
+  SYNTH_VOICE_OPTIONS,
+  normalizeSynthVoice,
+} from '../../engine/moduleCatalog';
+import type { DrillPrompt, SynthVoice } from '../../engine/types';
 import { useAppStore } from '../../store/useAppStore';
 import { EarIdentify } from '../modes/EarIdentify';
 import { KeyboardIdentify } from '../modes/KeyboardIdentify';
@@ -76,6 +81,7 @@ export function SessionRunner() {
   const loadNextPrompt = useCallback(
     (avoidKey?: string) => {
       clearAdvanceTimer();
+      audioEngine.clearScheduledPlayback();
       setWrongCount(0);
       setManualHint(false);
       setTimeoutHint(false);
@@ -151,10 +157,18 @@ export function SessionRunner() {
     return () => window.clearTimeout(timer);
   }, [prompt.id, settings.hintMode, settings.hintTimeoutSec, lockedAdvance]);
 
-  // Cleanup advance timer on unmount
-  useEffect(() => () => clearAdvanceTimer(), []);
+  // Cleanup advance timer and audio on unmount
+  useEffect(
+    () => () => {
+      clearAdvanceTimer();
+      audioEngine.stopMetronome();
+      audioEngine.clearScheduledPlayback();
+      audioEngine.releaseAll();
+    },
+    [],
+  );
 
-  // Track active notes across InputBus
+  // Track active notes across InputBus & clear on blur/hidden
   useEffect(() => {
     const held = new Set<number>();
     const unsub = inputBus.subscribe((ev) => {
@@ -166,7 +180,26 @@ export function SessionRunner() {
         setBusActiveNotes(Array.from(held));
       }
     });
-    return unsub;
+
+    const clearHeldAndRelease = () => {
+      if (held.size > 0) {
+        held.clear();
+        setBusActiveNotes([]);
+      }
+      audioEngine.releaseAll();
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) clearHeldAndRelease();
+    };
+
+    window.addEventListener('blur', clearHeldAndRelease);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      unsub();
+      window.removeEventListener('blur', clearHeldAndRelease);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, []);
 
   // Hardware & Keyboard Inputs
@@ -278,7 +311,7 @@ export function SessionRunner() {
     >
       {/* Top Practice HUD */}
       <header className="sticky top-0 z-20 border-b border-[#232933] bg-[#14181F]/95 backdrop-blur-md">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-2.5">
+        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-3 px-3 py-2.5 sm:px-5">
           <div className="flex items-center gap-2.5">
             <button
               type="button"
@@ -398,6 +431,25 @@ export function SessionRunner() {
               )}
             </button>
 
+            {/* Instrument Sound Selector */}
+            <select
+              data-testid="hud-voice-select"
+              aria-label="Instrument sound"
+              value={normalizeSynthVoice(settings.synthVoice)}
+              onChange={(e) => {
+                const nextVoice = e.target.value as SynthVoice;
+                audioEngine.setSynthVoice(nextVoice);
+                updateSettings({ synthVoice: nextVoice });
+              }}
+              className="rounded-xl border border-[#232933] bg-[#0B0D10] px-2.5 py-1.5 text-xs font-semibold text-slate-200 outline-none hover:border-slate-500"
+            >
+              {SYNTH_VOICE_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+
             {/* Mute Toggle */}
             <button
               type="button"
@@ -442,7 +494,7 @@ export function SessionRunner() {
       </header>
 
       {/* Main Stage */}
-      <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col justify-between gap-4 px-4 py-5">
+      <main className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col justify-between gap-4 px-3 py-5 sm:px-5">
         <div className="space-y-4">
           {prompt.interactionMode === 'StaffIdentify' && (
             <StaffIdentify

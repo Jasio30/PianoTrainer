@@ -73,7 +73,12 @@ export type StaffTheme = 'paper' | 'dark';
 export type MatchStrictness = 'octave' | 'pitchClass';
 export type PacingMode = 'wait' | 'tempo';
 export type HintMode = 'off' | 'afterWrong' | 'afterTimeout' | 'always';
-export type SynthVoice = 'studio-piano' | 'electric-piano';
+export type SynthVoice =
+  | 'grand-piano'
+  | 'synthesizer'
+  | 'organ'
+  | 'electric-piano';
+export type PianoOctaveSpan = 'full' | 'auto' | 2 | 3 | 4;
 
 export type AccidentalGlyph = '' | '#' | 'b' | 'n' | '##' | 'bb';
 
@@ -487,7 +492,7 @@ export interface PracticeSettings {
   matchStrictness: MatchStrictness;
   midiWindowMs: number;
   mouseAutoSubmitChord: boolean;
-  pianoOctaveSpan: 'auto' | 2 | 3 | 4;
+  pianoOctaveSpan: PianoOctaveSpan;
   showQwertyLabels: boolean;
   showKeyNoteLabels: boolean;
   qwertyBaseOctave: number;

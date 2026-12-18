@@ -6,7 +6,11 @@ import {
   createEmptyAnalytics,
   recordAttempt as recordAnalyticsAttempt,
 } from '../engine/analytics';
-import { DEFAULT_SETTINGS } from '../engine/moduleCatalog';
+import {
+  DEFAULT_SETTINGS,
+  normalizePianoOctaveSpan,
+  normalizeSynthVoice,
+} from '../engine/moduleCatalog';
 import type {
   AnalyticsStore,
   ModuleId,
@@ -133,7 +137,31 @@ export const useAppStore = create<AppState>()(
     }),
     {
       name: 'pianotrainer-store-v2',
+      version: 2,
       storage: createJSONStorage(() => localStorage),
+      migrate: (persistedState: unknown, version: number) => {
+        if (!persistedState || typeof persistedState !== 'object') {
+          return persistedState;
+        }
+        const state = persistedState as {
+          settings?: Partial<PracticeSettings> & { synthVoice?: unknown; pianoOctaveSpan?: unknown };
+          [key: string]: unknown;
+        };
+        const rawSettings = state.settings ?? {};
+        const nextSettings: PracticeSettings = {
+          ...DEFAULT_SETTINGS,
+          ...rawSettings,
+          synthVoice: normalizeSynthVoice(rawSettings.synthVoice),
+          pianoOctaveSpan:
+            version < 2
+              ? 'full'
+              : normalizePianoOctaveSpan(rawSettings.pianoOctaveSpan),
+        };
+        return {
+          ...state,
+          settings: nextSettings,
+        };
+      },
       partialize: (state) => ({
         settings: state.settings,
         moduleOverrides: state.moduleOverrides,

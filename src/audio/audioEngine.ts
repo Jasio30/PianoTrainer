@@ -1,6 +1,16 @@
 import * as Tone from 'tone';
-import { Note } from 'tonal';
+import { normalizeSynthVoice } from '../engine/moduleCatalog';
 import type { NoteDuration, SightReadingMeasure, SynthVoice } from '../engine/types';
+import {
+  type ActiveVoice,
+  type InstrumentAudioGraph,
+  createInstrumentAudioGraph,
+  disposeInstrumentAudioGraph,
+  setGraphReverbWet,
+  spawnVoice,
+} from './voiceSynthesizer';
+
+const MAX_POLYPHONY = 24;
 
 function durationToBeats(dur: NoteDuration): number {
   switch (dur) {
@@ -23,34 +33,105 @@ function durationToBeats(dur: NoteDuration): number {
   }
 }
 
-class LocalAudioEngine {
-  private limiter: Tone.Limiter | null = null;
-  private filter: Tone.Filter | null = null;
-  private reverb: Tone.Reverb | null = null;
-  private studioSynth: Tone.PolySynth | null = null;
-  private electricSynth: Tone.PolySynth | null = null;
+function createNativeAudioContext(): AudioContext {
+  const Ctor =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext })
+      .webkitAudioContext;
+  if (!Ctor) {
+    throw new Error('Web Audio API is not supported in this browser.');
+  }
+  return new Ctor({ latencyHint: 'interactive' });
+}
+
+interface HeldNoteToken {
+  midi: number;
+  released: boolean;
+  superseded: boolean;
+  voice: ActiveVoice | null;
+}
+
+export class LocalAudioEngine {
+  private readonly createAudioCtx?: () => AudioContext;
+  private graph: InstrumentAudioGraph | null = null;
+  private initPromise: Promise<boolean> | null = null;
+
   private metroHigh: Tone.MembraneSynth | null = null;
   private metroLow: Tone.MembraneSynth | null = null;
-
+  private metroStarted = false;
   private metroLoopId: number | null = null;
   private scheduledEventIds: number[] = [];
-  private activeHeldNotes = new Map<number, { name: string; synth: Tone.PolySynth }>();
 
-  private started = false;
+  private nextVoiceId = 1;
+  private activeVoices = new Map<number, ActiveVoice>();
+  private scheduledVoices = new Set<ActiveVoice>();
+  private heldTokens = new Map<number, HeldNoteToken>();
+
   private muted = false;
   private autoMutedForMic = false;
-  private synthVoice: SynthVoice = 'studio-piano';
-  private playbackTimers: number[] = [];
+  private synthVoice: SynthVoice = 'grand-piano';
+  private playbackTimers: ReturnType<typeof globalThis.setTimeout>[] = [];
+  private playbackEpoch = 0;
 
-  async ensureStarted(): Promise<boolean> {
+  constructor(createAudioCtx?: () => AudioContext) {
+    this.createAudioCtx = createAudioCtx;
+  }
+
+  private async ensureInstrumentReady(): Promise<boolean> {
+    if (!this.createAudioCtx && typeof window === 'undefined') return false;
+    if (this.graph && this.graph.ctx.state === 'running') {
+      return true;
+    }
+    if (this.initPromise) {
+      return this.initPromise;
+    }
+
+    this.initPromise = (async () => {
+      try {
+        if (!this.graph) {
+          const ctx = this.createAudioCtx
+            ? this.createAudioCtx()
+            : createNativeAudioContext();
+          this.graph = createInstrumentAudioGraph(ctx);
+          setGraphReverbWet(this.graph, this.synthVoice);
+        }
+        if (this.graph.ctx.state !== 'running') {
+          await this.graph.ctx.resume();
+        }
+        return this.graph.ctx.state === 'running';
+      } catch {
+        return false;
+      } finally {
+        this.initPromise = null;
+      }
+    })();
+
+    return this.initPromise;
+  }
+
+  private async ensureMetronomeReady(): Promise<boolean> {
     if (typeof window === 'undefined') return false;
     try {
       if (Tone.getContext().state !== 'running') {
         await Tone.start();
       }
-      if (!this.started) {
-        this.initAudioGraph();
-        this.started = true;
+      if (!this.metroStarted) {
+        this.metroHigh = new Tone.MembraneSynth({
+          pitchDecay: 0.014,
+          octaves: 3,
+          oscillator: { type: 'triangle' },
+          envelope: { attack: 0.001, decay: 0.055, sustain: 0, release: 0.03 },
+          volume: -7,
+        }).toDestination();
+
+        this.metroLow = new Tone.MembraneSynth({
+          pitchDecay: 0.014,
+          octaves: 2,
+          oscillator: { type: 'sine' },
+          envelope: { attack: 0.001, decay: 0.045, sustain: 0, release: 0.03 },
+          volume: -12,
+        }).toDestination();
+        this.metroStarted = true;
       }
       return true;
     } catch {
@@ -58,85 +139,94 @@ class LocalAudioEngine {
     }
   }
 
-  private initAudioGraph(): void {
-    this.limiter = new Tone.Limiter(-2).toDestination();
-
-    this.reverb = new Tone.Reverb({
-      decay: 1.5,
-      wet: 0.16,
-    }).connect(this.limiter);
-
-    this.filter = new Tone.Filter({
-      type: 'lowpass',
-      frequency: 4200,
-      rolloff: -12,
-    }).connect(this.reverb);
-
-    this.studioSynth = new Tone.PolySynth(Tone.Synth, {
-      oscillator: {
-        type: 'custom',
-        partials: [1, 0.5, 0.28, 0.16, 0.08, 0.04],
-      },
-      envelope: {
-        attack: 0.005,
-        decay: 1.35,
-        sustain: 0.14,
-        release: 0.95,
-      },
-      volume: -8,
-    });
-    this.studioSynth.maxPolyphony = 16;
-    this.studioSynth.connect(this.filter);
-
-    this.electricSynth = new Tone.PolySynth(Tone.FMSynth, {
-      harmonicity: 2,
-      modulationIndex: 2.2,
-      oscillator: { type: 'sine' },
-      envelope: {
-        attack: 0.004,
-        decay: 0.9,
-        sustain: 0.2,
-        release: 0.75,
-      },
-      modulation: { type: 'triangle' },
-      modulationEnvelope: {
-        attack: 0.002,
-        decay: 0.35,
-        sustain: 0.05,
-        release: 0.3,
-      },
-      volume: -9,
-    });
-    this.electricSynth.maxPolyphony = 16;
-    this.electricSynth.connect(this.filter);
-
-    this.metroHigh = new Tone.MembraneSynth({
-      pitchDecay: 0.014,
-      octaves: 3,
-      oscillator: { type: 'triangle' },
-      envelope: { attack: 0.001, decay: 0.055, sustain: 0, release: 0.03 },
-      volume: -7,
-    }).connect(this.limiter);
-
-    this.metroLow = new Tone.MembraneSynth({
-      pitchDecay: 0.014,
-      octaves: 2,
-      oscillator: { type: 'sine' },
-      envelope: { attack: 0.001, decay: 0.045, sustain: 0, release: 0.03 },
-      volume: -12,
-    }).connect(this.limiter);
+  async ensureStarted(): Promise<boolean> {
+    const instOk = await this.ensureInstrumentReady();
+    if (!instOk) return false;
+    if (typeof window !== 'undefined') {
+      void this.ensureMetronomeReady();
+    }
+    return true;
   }
 
-  private getActiveSynth(): Tone.PolySynth | null {
-    return this.synthVoice === 'electric-piano'
-      ? this.electricSynth
-      : this.studioSynth;
+  private spawnManagedVoice(opts: {
+    voiceType: SynthVoice;
+    midi: number;
+    gainVel: number;
+    startTime: number;
+    durationSec?: number;
+    isScheduled?: boolean;
+  }): ActiveVoice | null {
+    if (!this.graph) return null;
+
+    // Steal oldest voice when at polyphony limit (preferring voices already in release)
+    while (this.activeVoices.size >= MAX_POLYPHONY) {
+      let victim: ActiveVoice | undefined;
+      for (const v of this.activeVoices.values()) {
+        if (v.isReleased) {
+          victim = v;
+          break;
+        }
+      }
+      if (!victim) {
+        victim = this.activeVoices.values().next().value;
+      }
+      if (!victim) break;
+      this.activeVoices.delete(victim.id);
+      this.scheduledVoices.delete(victim);
+      victim.forceStop(0.015);
+    }
+
+    const id = this.nextVoiceId++;
+    const voice = spawnVoice(this.graph, {
+      id,
+      voiceType: opts.voiceType,
+      midi: opts.midi,
+      gainVel: opts.gainVel,
+      startTime: opts.startTime,
+      durationSec: opts.durationSec,
+      onEnded: () => {
+        this.activeVoices.delete(id);
+        this.scheduledVoices.delete(voice);
+      },
+    });
+
+    this.activeVoices.set(id, voice);
+    if (opts.isScheduled) {
+      this.scheduledVoices.add(voice);
+    }
+    return voice;
+  }
+
+  private dampSamePitchVoices(midi: number): void {
+    for (const voice of Array.from(this.activeVoices.values())) {
+      if (voice.midi === midi) {
+        this.activeVoices.delete(voice.id);
+        this.scheduledVoices.delete(voice);
+        voice.forceStop(0.025);
+      }
+    }
   }
 
   setSynthVoice(voice: SynthVoice): void {
-    if (this.synthVoice === voice) return;
+    const normalized = normalizeSynthVoice(voice);
+    if (this.synthVoice === normalized) return;
     this.releaseAll();
-    this.synthVoice = voice;
+    this.synthVoice = normalized;
+    if (this.graph) {
+      setGraphReverbWet(this.graph, normalized);
+    }
+  }
+
+  getSynthVoice(): SynthVoice {
+    return this.synthVoice;
+  }
+
+  getActiveHeldCount(): number {
+    return this.heldTokens.size;
+  }
+
+  getActiveVoiceCount(): number {
+    return this.activeVoices.size;
   }
 
   setMuted(muted: boolean): void {
@@ -157,25 +247,50 @@ class LocalAudioEngine {
     return this.muted || this.autoMutedForMic;
   }
 
-  private midiToName(midi: number): string {
-    return Note.fromMidi(midi) || 'C4';
-  }
-
-  async playNote(midi: number, durationSec = 0.55, bypassMicMute = false): Promise<void> {
+  async playNote(
+    midi: number,
+    durationSec = 0.55,
+    bypassMicMute = false,
+  ): Promise<void> {
     if (this.muted || (!bypassMicMute && this.autoMutedForMic)) return;
-    const ok = await this.ensureStarted();
-    const synth = this.getActiveSynth();
-    if (!ok || !synth) return;
-    synth.triggerAttackRelease(this.midiToName(midi), durationSec, Tone.now(), 0.78);
+    const ok = await this.ensureInstrumentReady();
+    if (!ok || !this.graph) return;
+    this.dampSamePitchVoices(midi);
+    this.spawnManagedVoice({
+      voiceType: this.synthVoice,
+      midi,
+      gainVel: 0.78,
+      startTime: this.graph.ctx.currentTime,
+      durationSec,
+    });
   }
 
-  async playChord(midis: number[], durationSec = 0.9, bypassMicMute = false): Promise<void> {
-    if (this.muted || (!bypassMicMute && this.autoMutedForMic) || midis.length === 0) return;
-    const ok = await this.ensureStarted();
-    const synth = this.getActiveSynth();
-    if (!ok || !synth) return;
-    const names = midis.map((m) => this.midiToName(m));
-    synth.triggerAttackRelease(names, durationSec, Tone.now(), 0.72);
+  async playChord(
+    midis: number[],
+    durationSec = 0.9,
+    bypassMicMute = false,
+  ): Promise<void> {
+    if (
+      this.muted ||
+      (!bypassMicMute && this.autoMutedForMic) ||
+      midis.length === 0
+    ) {
+      return;
+    }
+    const ok = await this.ensureInstrumentReady();
+    if (!ok || !this.graph) return;
+    const now = this.graph.ctx.currentTime;
+    const uniqueMidis = Array.from(new Set(midis));
+    for (const midi of uniqueMidis) {
+      this.dampSamePitchVoices(midi);
+      this.spawnManagedVoice({
+        voiceType: this.synthVoice,
+        midi,
+        gainVel: 0.72,
+        startTime: now,
+        durationSec,
+      });
+    }
   }
 
   async playMelodicSequence(
@@ -185,17 +300,34 @@ class LocalAudioEngine {
     onStep?: (index: number) => void,
   ): Promise<void> {
     this.clearScheduledPlayback();
-    if (this.muted || (!bypassMicMute && this.autoMutedForMic) || midis.length === 0) return;
-    const ok = await this.ensureStarted();
-    const synth = this.getActiveSynth();
-    if (!ok || !synth) return;
+    if (
+      this.muted ||
+      (!bypassMicMute && this.autoMutedForMic) ||
+      midis.length === 0
+    ) {
+      return;
+    }
+    const epoch = this.playbackEpoch;
+    const ok = await this.ensureInstrumentReady();
+    if (!ok || !this.graph || epoch !== this.playbackEpoch) return;
 
-    const now = Tone.now() + 0.04;
-    midis.forEach((m, idx) => {
-      const t = now + idx * stepSec;
-      synth.triggerAttackRelease(this.midiToName(m), stepSec * 0.85, t, 0.78);
+    const now = this.graph.ctx.currentTime + 0.04;
+    midis.forEach((midi, idx) => {
+      if (!this.graph) return;
+      const when = now + idx * stepSec;
+      this.spawnManagedVoice({
+        voiceType: this.synthVoice,
+        midi,
+        gainVel: 0.78,
+        startTime: when,
+        durationSec: Math.max(0.12, stepSec * 0.85),
+        isScheduled: true,
+      });
       if (onStep) {
-        const timer = window.setTimeout(() => onStep(idx), Math.round((idx * stepSec + 0.04) * 1000));
+        const timer = globalThis.setTimeout(
+          () => onStep(idx),
+          Math.round((idx * stepSec + 0.04) * 1000),
+        );
         this.playbackTimers.push(timer);
       }
     });
@@ -212,12 +344,12 @@ class LocalAudioEngine {
   ): Promise<void> {
     this.clearScheduledPlayback();
     if (this.muted || (!options?.bypassMicMute && this.autoMutedForMic)) return;
-    const ok = await this.ensureStarted();
-    const synth = this.getActiveSynth();
-    if (!ok || !synth) return;
+    const epoch = this.playbackEpoch;
+    const ok = await this.ensureInstrumentReady();
+    if (!ok || !this.graph || epoch !== this.playbackEpoch) return;
 
     const secPerBeat = 60 / Math.max(40, Math.min(200, bpm));
-    const startSec = Tone.now() + 0.06;
+    const startSec = this.graph.ctx.currentTime + 0.06;
     let beatCursor = 0;
     let globalIdx = 0;
 
@@ -229,17 +361,25 @@ class LocalAudioEngine {
         const durSec = durBeats * secPerBeat;
         const whenSec = startSec + beatCursor * secPerBeat;
         if (!ev.isRest) {
-          synth.triggerAttackRelease(
-            this.midiToName(ev.midi),
-            Math.max(0.12, durSec * 0.88),
-            whenSec,
-            0.78,
-          );
+          this.spawnManagedVoice({
+            voiceType: this.synthVoice,
+            midi: ev.midi,
+            gainVel: 0.78,
+            startTime: whenSec,
+            durationSec: Math.max(0.12, durSec * 0.88),
+            isScheduled: true,
+          });
         }
         const idxSnapshot = globalIdx;
         if (options?.onNoteStep) {
-          const msDelay = Math.max(0, Math.round((whenSec - Tone.now()) * 1000));
-          const timer = window.setTimeout(() => options.onNoteStep?.(idxSnapshot), msDelay);
+          const msDelay = Math.max(
+            0,
+            Math.round((whenSec - this.graph.ctx.currentTime) * 1000),
+          );
+          const timer = globalThis.setTimeout(
+            () => options.onNoteStep?.(idxSnapshot),
+            msDelay,
+          );
           this.playbackTimers.push(timer);
         }
         beatCursor += durBeats;
@@ -249,49 +389,139 @@ class LocalAudioEngine {
 
     if (options?.onDone) {
       const totalMs = Math.round((beatCursor * secPerBeat + 0.15) * 1000);
-      const doneTimer = window.setTimeout(() => options.onDone?.(), totalMs);
+      const doneTimer = globalThis.setTimeout(() => options.onDone?.(), totalMs);
       this.playbackTimers.push(doneTimer);
     }
   }
 
   clearScheduledPlayback(): void {
+    this.playbackEpoch += 1;
     for (const id of this.playbackTimers) {
-      window.clearTimeout(id);
+      globalThis.clearTimeout(id);
     }
     this.playbackTimers = [];
+
+    for (const voice of Array.from(this.scheduledVoices)) {
+      this.scheduledVoices.delete(voice);
+      this.activeVoices.delete(voice.id);
+      voice.forceStop(0.02);
+    }
   }
 
   async noteOn(midi: number, velocity = 90): Promise<void> {
     if (this.isEffectivelyMuted()) return;
-    const ok = await this.ensureStarted();
-    const synth = this.getActiveSynth();
-    if (!ok || !synth) return;
 
-    const name = this.midiToName(midi);
-    const prev = this.activeHeldNotes.get(midi);
-    if (prev) {
-      prev.synth.triggerRelease(prev.name, Tone.now());
+    const gainVel = Math.max(0.15, Math.min(1, velocity / 127));
+
+    // Register token synchronously BEFORE awaiting resume() so a fast noteOff is never missed
+    const prevToken = this.heldTokens.get(midi);
+    if (prevToken) {
+      prevToken.released = true;
+      prevToken.superseded = true;
+      if (prevToken.voice) {
+        this.activeVoices.delete(prevToken.voice.id);
+        prevToken.voice.forceStop(0.025);
+      }
     }
-    this.activeHeldNotes.set(midi, { name, synth });
-    const normVel = Math.max(0.15, Math.min(1, velocity / 127));
-    synth.triggerAttack(name, Tone.now(), normVel);
+
+    const token: HeldNoteToken = {
+      midi,
+      released: false,
+      superseded: false,
+      voice: null,
+    };
+    this.heldTokens.set(midi, token);
+
+    // Fast synchronous path when context is already running
+    if (this.graph && this.graph.ctx.state === 'running') {
+      this.dampSamePitchVoices(midi);
+      const voice = this.spawnManagedVoice({
+        voiceType: this.synthVoice,
+        midi,
+        gainVel,
+        startTime: this.graph.ctx.currentTime,
+      });
+      token.voice = voice;
+      return;
+    }
+
+    const ok = await this.ensureInstrumentReady();
+    if (!ok || !this.graph) {
+      if (this.heldTokens.get(midi) === token) {
+        this.heldTokens.delete(midi);
+      }
+      return;
+    }
+
+    if (token.superseded || this.isEffectivelyMuted()) {
+      if (this.heldTokens.get(midi) === token) {
+        this.heldTokens.delete(midi);
+      }
+      return;
+    }
+
+    this.dampSamePitchVoices(midi);
+
+    if (token.released) {
+      // User already released key while context was resuming: play brief finite pluck, never stick
+      this.spawnManagedVoice({
+        voiceType: this.synthVoice,
+        midi,
+        gainVel,
+        startTime: this.graph.ctx.currentTime,
+        durationSec: 0.18,
+      });
+      return;
+    }
+
+    const voice = this.spawnManagedVoice({
+      voiceType: this.synthVoice,
+      midi,
+      gainVel,
+      startTime: this.graph.ctx.currentTime,
+    });
+    token.voice = voice;
   }
 
   noteOff(midi: number): void {
-    const held = this.activeHeldNotes.get(midi);
-    if (!held) return;
-    this.activeHeldNotes.delete(midi);
-    held.synth.triggerRelease(held.name, Tone.now());
+    const token = this.heldTokens.get(midi);
+    if (!token) return;
+    this.heldTokens.delete(midi);
+    token.released = true;
+    if (token.voice) {
+      token.voice.release();
+    }
   }
 
   releaseAll(): void {
-    this.activeHeldNotes.clear();
-    this.studioSynth?.releaseAll();
-    this.electricSynth?.releaseAll();
+    for (const token of this.heldTokens.values()) {
+      token.released = true;
+      token.superseded = true;
+    }
+    this.heldTokens.clear();
+    this.clearScheduledPlayback();
+
+    for (const voice of Array.from(this.activeVoices.values())) {
+      this.activeVoices.delete(voice.id);
+      voice.forceStop(0.03);
+    }
+  }
+
+  dispose(): void {
+    this.releaseAll();
+    this.stopMetronome();
+    if (this.graph) {
+      disposeInstrumentAudioGraph(this.graph);
+      this.graph = null;
+    }
   }
 
   playMetronomeClick(accent: boolean): void {
     if (this.muted) return;
+    if (!this.metroStarted) {
+      void this.ensureMetronomeReady();
+      return;
+    }
     if (accent) {
       this.metroHigh?.triggerAttackRelease('C5', '32n', Tone.now(), 0.9);
     } else {
@@ -304,7 +534,7 @@ class LocalAudioEngine {
     beatsPerBar: number,
     onBeat: (beatIndex: number, nowPerfMs: number) => void,
   ): Promise<void> {
-    const ok = await this.ensureStarted();
+    const ok = await this.ensureMetronomeReady();
     if (!ok) return;
     this.stopMetronome();
 
@@ -332,6 +562,7 @@ class LocalAudioEngine {
   }
 
   stopMetronome(): void {
+    if (typeof window === 'undefined' || !this.metroStarted) return;
     const transport = Tone.getTransport();
     if (this.metroLoopId !== null) {
       transport.clear(this.metroLoopId);

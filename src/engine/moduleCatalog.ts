@@ -1,4 +1,54 @@
-import type { CategoryId, CategoryMeta, ModuleDefinition, ModuleId, PracticeSettings } from './types';
+import type {
+  CategoryId,
+  CategoryMeta,
+  ModuleDefinition,
+  ModuleId,
+  PianoOctaveSpan,
+  PracticeSettings,
+  SynthVoice,
+} from './types';
+
+export const FULL_PIANO_START_MIDI = 21; // A0
+export const FULL_PIANO_END_MIDI = 108; // C8
+
+export interface SynthVoiceOption {
+  id: SynthVoice;
+  label: string;
+  shortLabel: string;
+}
+
+export const SYNTH_VOICE_OPTIONS: SynthVoiceOption[] = [
+  { id: 'grand-piano', label: 'Grand Piano', shortLabel: 'Grand Piano' },
+  { id: 'synthesizer', label: 'Synthesizer', shortLabel: 'Synth' },
+  { id: 'organ', label: 'Organ', shortLabel: 'Organ' },
+  { id: 'electric-piano', label: 'Electric Piano', shortLabel: 'E-Piano' },
+];
+
+export function normalizeSynthVoice(voice: unknown): SynthVoice {
+  if (
+    voice === 'grand-piano' ||
+    voice === 'synthesizer' ||
+    voice === 'organ' ||
+    voice === 'electric-piano'
+  ) {
+    return voice;
+  }
+  // Legacy 'studio-piano' or unknown values map cleanly to Grand Piano
+  return 'grand-piano';
+}
+
+export function normalizePianoOctaveSpan(span: unknown): PianoOctaveSpan {
+  if (
+    span === 'full' ||
+    span === 'auto' ||
+    span === 2 ||
+    span === 3 ||
+    span === 4
+  ) {
+    return span;
+  }
+  return 'full';
+}
 
 export const CATEGORY_LIST: CategoryMeta[] = [
   {
@@ -468,14 +518,14 @@ export const DEFAULT_SETTINGS: PracticeSettings = {
   matchStrictness: 'octave',
   midiWindowMs: 80,
   mouseAutoSubmitChord: true,
-  pianoOctaveSpan: 'auto',
+  pianoOctaveSpan: 'full',
   showQwertyLabels: true,
   showKeyNoteLabels: false,
   qwertyBaseOctave: 4,
   staffTheme: 'paper',
   notationSystem: 'english',
   accidentalPreference: 'key',
-  synthVoice: 'studio-piano',
+  synthVoice: 'grand-piano',
   muted: false,
   micNoiseGate: 0.018,
   micClarity: 0.92,
